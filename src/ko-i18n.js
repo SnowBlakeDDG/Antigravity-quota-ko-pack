@@ -774,7 +774,35 @@ function installRendererLocalization(ipcRenderer, contextBridge, inlineDict) {
     } catch (_) {}
   }
 
-  // --- ChatGPT-style Dual-Arc Model Quota Gauges (Gemini / Claude / Argon) ---
+  // --- ChatGPT-style Dual-Arc Model Quota Gauges (Gemini / Claude / Standalone Experimental) ---
+  // Retire Argon gauge from the UI starting 2026-12-01 (after 11/30), while retaining
+  // standalone/experimental quota classification, parsing, and badge rendering logic.
+  const ARGON_RETIRE_AT_MS = new Date(2026, 11, 1, 0, 0, 0, 0).getTime();
+  function isArgonRetired() {
+    return Date.now() >= ARGON_RETIRE_AT_MS;
+  }
+
+  const ELEMENT_SYMBOLS = {
+    hydrogen: 'H', helium: 'He', lithium: 'Li', beryllium: 'Be', boron: 'B',
+    carbon: 'C', nitrogen: 'N', oxygen: 'O', fluorine: 'F', neon: 'Ne',
+    sodium: 'Na', magnesium: 'Mg', aluminum: 'Al', silicon: 'Si', phosphorus: 'P',
+    sulfur: 'S', chlorine: 'Cl', argon: 'Ar', potassium: 'K', calcium: 'Ca',
+    titanium: 'Ti', chromium: 'Cr', iron: 'Fe', cobalt: 'Co', nickel: 'Ni',
+    copper: 'Cu', zinc: 'Zn', krypton: 'Kr', xenon: 'Xe', radon: 'Rn',
+  };
+
+  function deriveExperimentalBadge(displayName) {
+    const cleaned = String(displayName || '')
+      .replace(/gemini\s*\d*/gi, '')
+      .replace(/\b(models?|standalone|단독|한도|모델)\b/gi, '')
+      .trim();
+    const tokens = cleaned.split(/[^A-Za-z0-9]+/).filter(Boolean);
+    const word = (tokens[tokens.length - 1] || cleaned || 'Ex').toLowerCase();
+    if (ELEMENT_SYMBOLS[word]) return ELEMENT_SYMBOLS[word];
+    const raw = tokens[tokens.length - 1] || 'Ex';
+    return raw.slice(0, 2).replace(/^[a-z]/, (c) => c.toUpperCase());
+  }
+
   const QUOTA_CACHE_KEY = 'agy_ko_quota_summary_v2';
   const QUOTA_GROUPS_SNAP_KEY = 'agy_ko_quota_groups_snapshot_v1';
   let quotaState = {
@@ -782,6 +810,7 @@ function installRendererLocalization(ipcRenderer, contextBridge, inlineDict) {
     claude: { fiveHour: null, weekly: null },
     argon: { fiveHour: null, weekly: null },
     neon: { fiveHour: null, weekly: null },
+    experimental: {},
     updatedAt: 0,
   };
   try {
@@ -792,6 +821,7 @@ function installRendererLocalization(ipcRenderer, contextBridge, inlineDict) {
         quotaState = { ...quotaState, ...parsed };
         if (quotaState.argon) quotaState.argon.fiveHour = null;
         if (!quotaState.neon) quotaState.neon = { fiveHour: null, weekly: null };
+        if (!quotaState.experimental || typeof quotaState.experimental !== 'object') quotaState.experimental = {};
       }
     } else {
       const oldQ = g.localStorage?.getItem('agy_ko_quota_summary_v1');
@@ -821,12 +851,16 @@ function installRendererLocalization(ipcRenderer, contextBridge, inlineDict) {
   }
 
   function classifyQuotaGroup(name) {
-    const s = String(name || '').toLowerCase();
+    const s = String(name || '').trim().toLowerCase();
+    if (!s) return null;
     if (s.includes('argon')) return 'argon';
     if (s.includes('neon')) return 'neon';
     if (s.includes('claude') || s.includes('gpt')) return 'claude';
-    if (s.includes('gemini')) return 'gemini';
-    return null;
+    if (s.includes('gemini') && !/(?:argon|neon|carbon|hydrogen|krypton|xenon|helium|radon|standalone|단독|\b4\b)/.test(s)) {
+      return 'gemini';
+    }
+    const slug = s.replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+    return slug ? `exp:${slug}` : null;
   }
 
   function classifyQuotaBucket(labelOrWindow) {
@@ -856,6 +890,7 @@ function installRendererLocalization(ipcRenderer, contextBridge, inlineDict) {
       if (!Array.isArray(groups) || groups.length === 0) return false;
       let updated = false;
       let sawNeonGroup = false;
+      const nextExperimental = {};
       const snapGroups = [];
       for (const grp of groups) {
         if (grp?.displayName) {
@@ -877,7 +912,20 @@ function installRendererLocalization(ipcRenderer, contextBridge, inlineDict) {
         const gKey = classifyQuotaGroup(grp?.displayName);
         if (!gKey || !Array.isArray(grp?.buckets)) continue;
         if (gKey === 'neon') sawNeonGroup = true;
-        if (!quotaState[gKey]) quotaState[gKey] = { fiveHour: null, weekly: null };
+        let targetBucketObj;
+        if (gKey.startsWith('exp:')) {
+          const expKey = gKey.slice(4);
+          nextExperimental[expKey] = {
+            displayName: grp.displayName,
+            symbol: deriveExperimentalBadge(grp.displayName),
+            fiveHour: null,
+            weekly: null,
+          };
+          targetBucketObj = nextExperimental[expKey];
+        } else {
+          if (!quotaState[gKey]) quotaState[gKey] = { fiveHour: null, weekly: null };
+          targetBucketObj = quotaState[gKey];
+        }
         for (const b of grp.buckets) {
           let bKey = classifyQuotaBucket(b?.window || b?.displayName || b?.bucketId);
           if (gKey === 'argon') {
@@ -898,10 +946,14 @@ function installRendererLocalization(ipcRenderer, contextBridge, inlineDict) {
             frac = 0;
           }
           if (typeof frac === 'number' && !Number.isNaN(frac)) {
-            quotaState[gKey][bKey] = Math.max(0, Math.min(100, Math.round(frac * 100)));
+            targetBucketObj[bKey] = Math.max(0, Math.min(100, Math.round(frac * 100)));
             updated = true;
           }
         }
+      }
+      if (JSON.stringify(quotaState.experimental || {}) !== JSON.stringify(nextExperimental)) {
+        quotaState.experimental = nextExperimental;
+        updated = true;
       }
       if (!sawNeonGroup && quotaState.neon && (quotaState.neon.fiveHour !== null || quotaState.neon.weekly !== null)) {
         quotaState.neon = { fiveHour: null, weekly: null };
@@ -1524,7 +1576,7 @@ function installRendererLocalization(ipcRenderer, contextBridge, inlineDict) {
     return `M ${start.x.toFixed(2)} ${start.y.toFixed(2)} A ${r} ${r} 0 ${largeArc} 1 ${end.x.toFixed(2)} ${end.y.toFixed(2)}`;
   }
 
-  function getGaugeCenterIconMarkup(key) {
+  function getGaugeCenterIconMarkup(key, symbol) {
     if (key === 'gemini') {
       // Gemini 4-point sparkle star icon
       return `<path d="M16 9.6 C16 13.1 18.9 16 22.4 16 C18.9 16 16 18.9 16 22.4 C16 18.9 13.1 16 9.6 16 C13.1 16 16 13.1 16 9.6 Z" fill="currentColor" opacity="0.88"/>`;
@@ -1545,11 +1597,9 @@ function installRendererLocalization(ipcRenderer, contextBridge, inlineDict) {
       rays.push(`<circle cx="16" cy="16" r="1.8" fill="currentColor" opacity="0.88"/>`);
       return rays.join('');
     }
-    if (key === 'neon') {
-      return `<text x="16" y="16.6" text-anchor="middle" dominant-baseline="central" fill="currentColor" opacity="0.9" style="font-size:9.5px;font-weight:800;font-family:var(--agy-ko-font-sans),system-ui,sans-serif;letter-spacing:-0.03em;">Ne</text>`;
-    }
-    // Argon chemical element symbol "Ar"
-    return `<text x="16" y="16.6" text-anchor="middle" dominant-baseline="central" fill="currentColor" opacity="0.9" style="font-size:9.5px;font-weight:800;font-family:var(--agy-ko-font-sans),system-ui,sans-serif;letter-spacing:-0.03em;">Ar</text>`;
+    const rawSym = symbol || (key === 'neon' ? 'Ne' : 'Ar');
+    const safeSym = String(rawSym).replace(/[<>&"']/g, '');
+    return `<text x="16" y="16.6" text-anchor="middle" dominant-baseline="central" fill="currentColor" opacity="0.9" style="font-size:9.5px;font-weight:800;font-family:var(--agy-ko-font-sans),system-ui,sans-serif;letter-spacing:-0.03em;">${safeSym}</text>`;
   }
 
   function showQuotaFloatingTooltip(anchorEl, text) {
@@ -1630,6 +1680,7 @@ function installRendererLocalization(ipcRenderer, contextBridge, inlineDict) {
         parent.insertBefore(bar, settingsBtn);
       }
 
+      const argonRetired = isArgonRetired();
       const hasStandaloneNeon =
         typeof quotaState.neon?.fiveHour === 'number' || typeof quotaState.neon?.weekly === 'number';
       const specs = [
@@ -1649,18 +1700,22 @@ function installRendererLocalization(ipcRenderer, contextBridge, inlineDict) {
           fiveHour: quotaState.claude.fiveHour,
           weekly: quotaState.claude.weekly,
         },
-        {
+      ];
+      if (!argonRetired) {
+        specs.push({
           key: 'argon',
+          symbol: 'Ar',
           titleKo: 'Argon 단독',
           titleEn: 'Argon',
           hasFiveHour: false,
           fiveHour: null,
           weekly: quotaState.argon.weekly,
-        },
-      ];
+        });
+      }
       if (hasStandaloneNeon) {
         specs.push({
           key: 'neon',
+          symbol: 'Ne',
           titleKo: 'Neon 단독',
           titleEn: 'Neon',
           hasFiveHour: typeof quotaState.neon?.fiveHour === 'number',
@@ -1668,16 +1723,33 @@ function installRendererLocalization(ipcRenderer, contextBridge, inlineDict) {
           weekly: quotaState.neon.weekly,
         });
       }
+      if (quotaState.experimental && typeof quotaState.experimental === 'object') {
+        for (const [expKey, expVal] of Object.entries(quotaState.experimental)) {
+          if (!expVal || (typeof expVal.fiveHour !== 'number' && typeof expVal.weekly !== 'number')) continue;
+          const cleanName = String(expVal.displayName || expKey).replace(/\s*(?:Models?|Standalone)\s*$/i, '').trim() || expKey;
+          specs.push({
+            key: `exp-${expKey}`,
+            symbol: expVal.symbol || deriveExperimentalBadge(cleanName),
+            titleKo: `${cleanName} 단독`,
+            titleEn: cleanName,
+            hasFiveHour: typeof expVal.fiveHour === 'number',
+            fiveHour: typeof expVal.fiveHour === 'number' ? expVal.fiveHour : null,
+            weekly: typeof expVal.weekly === 'number' ? expVal.weekly : null,
+          });
+        }
+      }
 
       const sig = JSON.stringify({
         g5: quotaState.gemini.fiveHour,
         gw: quotaState.gemini.weekly,
         c5: quotaState.claude.fiveHour,
         cw: quotaState.claude.weekly,
-        a5: quotaState.argon.fiveHour,
-        aw: quotaState.argon.weekly,
+        ar: argonRetired,
+        a5: argonRetired ? null : quotaState.argon.fiveHour,
+        aw: argonRetired ? null : quotaState.argon.weekly,
         n5: quotaState.neon?.fiveHour ?? null,
         nw: quotaState.neon?.weekly ?? null,
+        exp: quotaState.experimental || {},
         en: enabled,
         ref: isQuotaRefreshing,
       });
@@ -1741,7 +1813,7 @@ function installRendererLocalization(ipcRenderer, contextBridge, inlineDict) {
               ${topFillPath ? `<path d="${topFillPath}" stroke="currentColor" stroke-opacity="${topFillOp}" stroke-width="2.35" stroke-linecap="round" />` : ''}
               <path d="${botTrackPath}" stroke="currentColor" stroke-opacity="${botTrackOp}" stroke-width="2.35" stroke-linecap="round" />
               ${botFillPath ? `<path d="${botFillPath}" stroke="currentColor" stroke-opacity="${botFillOp}" stroke-width="2.35" stroke-linecap="round" />` : ''}
-              ${getGaugeCenterIconMarkup(item.key)}
+              ${getGaugeCenterIconMarkup(item.key, item.symbol)}
             </svg>
           `;
         };
@@ -1874,7 +1946,7 @@ function installRendererLocalization(ipcRenderer, contextBridge, inlineDict) {
           const needsInitialSync =
             quotaState.gemini.weekly === null ||
             quotaState.claude.weekly === null ||
-            quotaState.argon.weekly === null ||
+            (!isArgonRetired() && quotaState.argon.weekly === null) ||
             Date.now() - (quotaState.updatedAt || 0) > 60000;
           if (needsInitialSync) {
             triggerQuotaRefresh({ silent: true });
